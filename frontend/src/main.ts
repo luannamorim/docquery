@@ -1,7 +1,7 @@
 /**
  * docquery — ask the company's documents a question.
  *
- * Routing is by URL fragment (#/conversas/<id>, #/sinalizados) — deliberately
+ * Routing is by URL fragment (#/conversations/<id>, #/review) — deliberately
  * reopening the earlier "one screen, no client-side router" rule, like SSE and
  * the SPA itself before it. The fragment never reaches the server, so the
  * static mount needs no index.html fallback and no id lands in access or proxy
@@ -322,7 +322,7 @@ async function refreshRail(rail: HTMLElement) {
       button.title = item.title;
       button.dataset.title = item.title ?? "";
       if (item.id === currentConversation) button.setAttribute("aria-current", "true");
-      button.addEventListener("click", () => navigate(`#/conversas/${item.id}`));
+      button.addEventListener("click", () => navigate(`#/conversations/${item.id}`));
       rows.push(button);
       list.append(button);
     }
@@ -338,7 +338,7 @@ async function refreshRail(rail: HTMLElement) {
     // conversation; the rule says a different section starts here.
     const review = el("button", "rail-review");
     review.append(flagIcon(), el("span", undefined, "Documentos sinalizados"));
-    review.addEventListener("click", () => navigate("#/sinalizados"));
+    review.addEventListener("click", () => navigate("#/review"));
     rail.append(el("div", "rail-divider"), review);
   }
 
@@ -472,7 +472,7 @@ async function submit(
           // hashchange and re-render the thread out from under the answer just
           // streamed into it — and the question that grew this conversation is
           // not a place the back button should stop at.
-          history.replaceState(null, "", `#/conversas/${currentConversation}`);
+          history.replaceState(null, "", `#/conversations/${currentConversation}`);
         }
         if (event.rewritten) {
           // A mark inside the bubble, revealed on click.
@@ -509,12 +509,12 @@ async function start() {
     // the sign-in round trip is honoured — and on every hashchange, which is
     // how back/forward work without any handler knowing about history.
     const render = () => {
-      const conv = /^#\/conversas\/([\w-]+)$/.exec(location.hash);
+      const conv = /^#\/conversations\/([\w-]+)$/.exec(location.hash);
       if (conv) return void open(conv[1], rail, turns, scroll);
-      if (location.hash === "#/sinalizados" && feedbackEnabled) {
+      if (location.hash === "#/review" && feedbackEnabled) {
         return void showReview(rail, turns, scroll);
       }
-      // Unrecognised fragments — a stale link, a typo, #/sinalizados with the
+      // Unrecognised fragments — a stale link, a typo, #/review with the
       // feature off — show home and say so in the address bar.
       if (location.hash) {
         history.replaceState(null, "", location.pathname + location.search);
