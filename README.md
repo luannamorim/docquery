@@ -53,9 +53,10 @@ flowchart TD
 
     subgraph Query
         F[User Query] --> G[Guard\ninjection check]
-        G --> H[Embed Query]
+        G --> G2[Follow-up Rewrite\n+ Decomposition]
+        G2 --> H[Embed Query]
         H --> I[Hybrid Retrieval\nRRF + sector filter]
-        I --> J[Cross-Encoder\nReranker]
+        I --> J[Cross-Encoder Reranker\n+ document affinity]
         J --> K[LLM Generation\nGPT-4o-mini]
         K --> L[Answer + Citations\n+ tokens + cost]
     end
@@ -115,6 +116,8 @@ The anti-fragmentation rule: the chunker never cuts a table mid-row. A table lar
 ### Images
 
 Figures are located and carried through with their page provenance, and chunks that contain one are tagged `content_type="figure"`. Image **captioning is deliberately not enabled**: describing a figure needs a vision-language model, which would add a large dependency and a per-document inference cost. The classification is already in place for it, so captioning can be added later as an opt-in step without touching the pipeline.
+
+Text that OCR recovers *inside* an embedded screenshot does reach the chunks. Docling stores it as children of the `PictureItem`, which the default chunk serializer renders as an empty placeholder — dropping exactly the text the OCR stage existed to recover. A custom picture serializer emits that nested text rebuilt into the rows a person sees: items whose boxes overlap vertically join left-to-right, so a label and the count beside it read as one row (`Ticket Atendimento Telefonia | 279`) instead of an unpaired list the LLM demonstrably misaligned. Those chunks are tagged `content_type="figure"` with the page they came from.
 
 A standalone PNG/JPG is a different case and *is* handled today: it goes through the same OCR path as a scanned page.
 
@@ -191,6 +194,8 @@ uv run docling-tools models download layout tableformer rapidocr
 A PDF that Docling cannot parse falls back to the legacy `pypdf` reader, so ingestion still succeeds with plain text. A Docling-only format (DOCX, PPTX, XLSX, images) that fails is logged and **skipped**, leaving the rest of the run and the index intact. Legacy formats keep their original behaviour: a broken `.txt` still aborts the run.
 
 Exceeding `DOCLING_MAX_FILE_MB` or `DOCLING_MAX_PAGES` is treated differently from a parse failure: it is operator policy, so the document is rejected with an explicit error rather than quietly downgraded to the legacy parser. Both limits are checked before any conversion work starts.
+
+A **partial** conversion is never indexed. A mid-pipeline timeout does not raise inside Docling — it marks the result `PARTIAL_SUCCESS` and hands back whatever converted before the cut, so a document whose OCR was killed used to be indexed as if it parsed cleanly, and every question about the missing text got a confident wrong answer. Any non-`SUCCESS` result is now rejected: a timeout fails the document with an error naming `DOCLING_TIMEOUT_SECONDS` (operator policy, like the size and page limits), and other partials fail as conversion errors.
 
 ### Running the Docling tests
 
@@ -529,6 +534,28 @@ Each citation carries the `folders` of its source for traceability. Full convent
 
 > **Upgrading:** the payload schema changed twice — `folders` and `sector` are both derived at ingest, and neither exists on older chunks. Payload indexes are only created with the collection, so **delete the collection and re-ingest**; re-ingesting alone leaves the new fields unindexed. Remove `TYPE_POLICY`, `DEFAULT_DOC_TYPE`, `CLEARANCE_POLICY`, `DEFAULT_CLEARANCE_LEVEL`, `MAX_CLEARANCE_LEVEL` and `AUTH_ROLE_CLEARANCE_MAP` from existing `.env` files — unknown keys fail startup with a validation error. `X-User-Clearance` is replaced by `X-User-Sectors`, and `doc_types` on `/query` by `folders`.
 
+## Query Understanding — Decomposition & Document Affinity
+
+A compound question about a named document — "o prazo do contrato da Acme **e** o valor" — used to fail in two independent ways at once: retrieval spread its slots across every contract in the corpus, and one cross-encoder pass over "prazo e valor" rated every candidate mediocre. Two features fix one half each.
+
+**Document affinity** (`QUERY_DOCUMENT_AFFINITY_ENABLED=true`, the default). The document a question names is a **ranking signal, not a filter** (`retrieve/affinity.py`). `document_terms` already puts the file name into the sparse index, so retrieval finds the contract's chunks even though only a fraction of them repeat the party's name — but the cross-encoder scores the passage text alone, so the signal survives RRF fusion and dies at the rerank. `named_sources` reads the same terms back out of the query, and `rerank(prefer_sources=...)` gives those passages the slots first. A preference, never a `Filter`: naming a document does not claim no other document is relevant. It costs no LLM call and no extra retrieval — only a set intersection over terms the index already holds — so it is on by default; turn it off for a corpus whose file names carry no meaning (`scan_001.pdf`), where the signal is only noise.
+
+Two details keep it honest. A term every candidate shares names nothing — "quais contratos temos" must not reorder the list on `contratos` — so it is dropped before matching, as is anything under 3 characters (a file named `contrato_de_prestacao.pdf` offers `de`, which appears in almost every Portuguese question). And `rerank` scores every candidate and truncates **last**: with 5 slots over 20 candidates the named document's clause can rank 9th, and promoting inside an already truncated list would never see it. When nothing is named the pass is behaviour-preserving, which is what keeps the [RAGAS baseline](#ragas-baseline) comparable.
+
+**Query decomposition** (`QUERY_DECOMPOSE_ENABLED`). Splits a question into the separate questions it asks (`generate/decompose.py`), so each part is retrieved *and reranked* against itself, then merges the contexts under a `QUERY_DECOMPOSE_MAX_CONTEXTS` ceiling. The code default is `false` because it costs an LLM call on every question, including the simple ones that gain nothing from it; `.env.example` ships it on because compound questions are normal in the target corpus. `QUERY_DECOMPOSE_MAX_PARTS` (3) is the cost ceiling — each part pays its own retrieval and rerank.
+
+**Both are needed, and the eval shows why.** Measured on the real corpus (`make compare-document-scope`, results in `eval/results/document_scope/`): source precision on the named document went **45%** with both off → **55%** with decomposition alone → **100%** with affinity alone. But affinity alone spends all five slots on the right contract and still misses the prazo clause. Affinity buys correctness, decomposition buys recall; only both together answer the question.
+
+## Update Dates — `modified_at`
+
+Every citation and every review-list entry carries when its document was last updated, because "unknown" and "updated today" are opposite answers when a reader is deciding whether to trust a passage.
+
+The filesystem's mtime is deliberately **not** a source: it records the last write to *this copy*, so in a corpus that arrives by sync, `docker cp` or checkout it holds the copy date — files under this repo's own `docs/` share one mtime to the sub-second. The date comes from, in order:
+
+1. **The library that recorded the edit** — SharePoint's `lastModifiedDateTime`, Drive's `modifiedTime` (outside Drive's default projection, so the fetcher requests it explicitly).
+2. **The timestamp the editor wrote inside the file** (`ingest/modified.py`) — PDF document information or OOXML core properties, parsed with `defusedxml` because the file is not ours to trust.
+3. **Nothing.** The field stays empty and the interface says *data desconhecida* — never the ingest or download time, which is the one date always available and always wrong.
+
 ## The Interface
 
 `docker compose up` serves a browser client at `http://localhost:8000/` — the same origin as the API, which is why [CORS](#production-considerations) still does not appear anywhere in this codebase and why there is one thing to deploy rather than two.
@@ -538,6 +565,10 @@ It is a small TypeScript app with no framework (Vite, ~270 kB), built in its own
 **Sources land before the answer.** That is the one thing this interface does that a general chat client cannot: retrieval and reranking both finish before the LLM is called, so the SSE stream emits the citations first and the reader watches the answer being written against documents already on screen. No spinner, and no waiting to find out whether it found the right contract.
 
 **Citations are bound to the prose.** Every `[n]` in the answer is live — hover it and its card lights up, click it and the passage expands. A coloured tab on each card marks the sector it came from, with the colour derived by hashing the folder name rather than configured, the same rule ingest follows when it derives the sector from the path.
+
+**Conversations and review live in the left rail.** With history enabled the rail lists your conversations, titled by their opening question; with feedback enabled a review entry below them opens the sector's reported documents — who flagged, when, with what comment, and the document's own update date — with resolution behind a confirmation dialog. Both are routed by URL fragment, so a conversation or the review panel survives a refresh and can be handed to a colleague as a link.
+
+**Flagging a stale document is one click on its source card.** After your own report every card of that document goes red and disables together — the report covers the document, not the passage — and the `[n]` markers in the prose mirror the flag. A card another asker flagged shows the flag but stays clickable: reports are per person, and someone else's must not stop you adding your own comment. The date line reads `atualização: <data>` — a fact, not a verdict; "atualizado" sat in contradiction beside a flagged document.
 
 **Sign-in is MSAL with authorization code + PKCE**, against a second Entra app registration of type SPA (public client, no secret — anything shipped to a browser is public). The API is untouched by this: it still only validates tokens and never issues them.
 
@@ -604,6 +635,24 @@ HISTORY_CONTEXT_TURNS=6      # how many earlier questions the rewrite may see
 
 > Measuring it: `python eval/scripts/compare_followup.py` retrieves each follow-up in `eval/dataset_multiturn.json` with and without the rewrite and reports the hit rate on the expected source. The rewrite earns its LLM call only while that number goes up.
 
+## Document Feedback — Outdated-Document Reports
+
+The people asking questions are the first to notice a document has gone stale, and without a channel that knowledge evaporates. With `FEEDBACK_ENABLED=true`, any asker can flag a cited document as outdated (`POST /feedback`, with an optional comment), and anyone in the document's sector can review and resolve the reports.
+
+**A report changes nothing in retrieval — but every asker now sees that it exists.** Flagging does not change ranking and does not trigger a re-ingest; it exists so a person reviews the document at its source. Its existence, though, travels back on every query as `flagged` on the sources — existence only: comments and counts stay in `GET /feedback`. The lookup is bounded by the caller's sectors like every other feedback read, and a failed lookup logs and degrades to unflagged sources, because answering questions must never depend on the feedback database.
+
+**The sector is snapshotted server-side, never taken from the client.** `sector_for_source` (`retrieve/lookup.py`) reads it from the index *with the caller's sectors in the Qdrant filter*, so flagging a document outside the caller's compartments answers 404 — the same "does not exist / cannot be reached" ambiguity the conversation routes preserve. A caller-supplied sector could file a report into a compartment its token does not grant.
+
+**Reviewing is a team act, unlike a conversation.** The review list is read by sector, not by owner: any member of the document's sector sees its reports — reporter name, comment, dates, and the document's current update date, read live from the index so a re-ingest after the flag shows here — and may resolve them (`POST /feedback/resolve`). The predicate is still a `WHERE` clause in the store, and the endpoints still answer **404, never 403**. Resolve is a POST with a body rather than a DELETE with a query parameter: a `source` is an arbitrary path or URI, and a query string lands in access and proxy logs — the same leak `/query/stream` avoids by never being GET.
+
+**Reports are deduplicated per person** — a repeat flag by the same `oid` updates that person's report rather than inflating the count — and live in **MySQL, never the Qdrant payload**: re-ingest deletes a source's chunks, and a report must outlive the re-ingest it is asking for.
+
+```bash
+FEEDBACK_ENABLED=true   # requires AUTH_ENABLED and HISTORY_DSN
+```
+
+Feedback shares history's MySQL but not its flag — `HISTORY_ENABLED` and `FEEDBACK_ENABLED` toggle independently. It requires `AUTH_ENABLED` because a report is deduplicated by the token's `oid` and listed by sector.
+
 ## Prompt Injection Guard
 
 The `/query` endpoint validates input before it reaches the retrieval pipeline. `src/docquery/api/guard.py` NFKC-normalizes the query (flattening fullwidth-Latin homoglyphs) then runs regex/heuristic checks:
@@ -647,7 +696,7 @@ The flag is **off by default** so the quickstart and the eval baseline stay repr
 
 ## API Reference
 
-When `AUTH_ENABLED=true`, every endpoint below except `GET /health` requires `Authorization: Bearer <token>` — see [Authentication](#authentication--azure-entra-id).
+When `AUTH_ENABLED=true`, every endpoint below except `GET /health` and `GET /config` requires `Authorization: Bearer <token>` — see [Authentication](#authentication--azure-entra-id).
 
 ### `GET /health`
 
@@ -656,6 +705,15 @@ Open even with auth enabled, so the container healthcheck can reach it.
 ```bash
 curl http://localhost:8000/health
 # {"status":"ok"}
+```
+
+### `GET /config`
+
+The other open endpoint: the browser needs these identifiers *before* it can obtain a token. Public by definition — tenant and application ids identify, they do not authenticate.
+
+```bash
+curl http://localhost:8000/config
+# {"tenantId":"...","clientId":"...","apiClientId":"...","appName":"docquery","feedbackEnabled":false}
 ```
 
 ### `POST /query`
@@ -672,13 +730,36 @@ Optional body fields scope retrieval (see [Folder Facets](#folder-facets--scoped
 ```json
 {
   "answer": "Markdown files are split using MarkdownHeaderTextSplitter [1]...",
-  "sources": [{"index": 1, "source": "docs/sample/ingestion.md", "chunk_index": 2, "score": 9.4, "text": "...", "section": "Ingestion Pipeline > Chunking", "folders": ["sample"]}],
+  "sources": [{"index": 1, "source": "docs/sample/ingestion.md", "chunk_index": 2, "score": 9.4, "text": "...", "section": "Ingestion Pipeline > Chunking", "folders": ["sample"], "modified_at": "2026-03-14T09:21:00Z", "flagged": false}],
   "query": "What chunking strategy is used?",
   "model": "gpt-4o-mini",
   "tokens_in": 842,
   "tokens_out": 87,
-  "cost_usd": 0.000178
+  "cost_usd": 0.000178,
+  "conversation_id": null,
+  "rewritten_query": null
 }
+```
+
+Each source carries `modified_at` (see [Update Dates](#update-dates--modified_at); empty when unknown) and `flagged` — whether an open outdated-document report exists for it (see [Document Feedback](#document-feedback--outdated-document-reports); always `false` when feedback is disabled). `conversation_id` and `rewritten_query` belong to [Conversation History](#conversation-history--multi-turn--audit).
+
+### `POST /query/stream`
+
+The same request and the same authorization, answered as Server-Sent Events: `sources` arrives first — retrieval and reranking finish before the LLM is called — then one `token` event per delta, then `done` with the totals. A mid-stream failure travels as an `error` event, since the status line is long gone by then.
+
+POST, never GET: `EventSource` only speaks GET, and a GET would put the question into access logs, proxy logs and browser history — undoing the care `rag.py` takes to log only a hash of the query. Read it with `fetch` + `ReadableStream`.
+
+```bash
+curl -N -X POST http://localhost:8000/query/stream \
+  -H "Content-Type: application/json" \
+  -d '{"query": "What chunking strategy is used?"}'
+# event: sources
+# data: {"sources": [...]}
+# event: token
+# data: {"t": "Markdown"}
+# ...
+# event: done
+# data: {"conversation_id": null, "query": "...", "rewritten_query": null, "model": "gpt-4o-mini", "tokens_in": 842, "tokens_out": 87, "cost_usd": 0.000178}
 ```
 
 ### `POST /ingest`
@@ -708,6 +789,16 @@ curl http://localhost:8000/ingest/e3b0c442-...
 # {"task_id": "e3b0c442-...", "status": "done", "chunks": 65, "deleted": 0, "error": null}
 ```
 
+### `GET /conversations`
+
+Your conversations, most recent first — id, title (the opening question, which is what you will recognise it by) and timestamps. Empty when history is disabled.
+
+```bash
+curl http://localhost:8000/conversations -H "Authorization: Bearer $TOKEN"
+# {"conversations": [{"id": "3f2a...", "title": "Qual o prazo de pagamento...",
+#   "created_at": "2026-08-15T18:44:02Z", "last_turn_at": "2026-08-15T18:47:31Z"}]}
+```
+
 ### `GET /conversations/{id}`
 
 Every turn of one of *your* conversations, oldest first. Requires `HISTORY_ENABLED`.
@@ -731,6 +822,40 @@ curl -X DELETE http://localhost:8000/conversations/3f2a... -H "Authorization: Be
 
 Erases the conversation and its turns. Available regardless of the retention policy — see [Conversation History](#conversation-history--multi-turn--audit).
 
+### `POST /feedback`
+
+Flag a document as outdated, with an optional comment for whoever reviews it (see [Document Feedback](#document-feedback--outdated-document-reports)). `201` on a new report, `200` when this caller had already flagged it — the report is updated, not duplicated. A source outside the caller's sectors, and one that does not exist, both answer `404`.
+
+```bash
+curl -X POST http://localhost:8000/feedback -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"source": "docs/contracts/acme_supply_2024.md", "comment": "valores da tabela 2 mudaram"}'
+# {"source": "docs/contracts/acme_supply_2024.md", "sector": "contracts", "created": true}
+```
+
+### `GET /feedback`
+
+The reported documents in the caller's sectors, newest activity first — report count, each comment with its reporter and date, and the document's current update date.
+
+```bash
+curl http://localhost:8000/feedback -H "Authorization: Bearer $TOKEN"
+# {"documents": [{"source": "docs/contracts/acme_supply_2024.md", "sector": "contracts",
+#   "report_count": 2, "last_reported_at": "2026-08-18T11:02:44Z",
+#   "comments": [{"comment": "valores da tabela 2 mudaram", "reported_at": "...", "reporter_name": "Ana Souza"}],
+#   "modified_at": "2026-03-14T09:21:00Z"}]}
+```
+
+### `POST /feedback/resolve`
+
+Erases every report for a document — it was reviewed, or the flag was wrong. Any member of the document's sector may resolve. A body rather than a query parameter, so the source never lands in access logs.
+
+```bash
+curl -X POST http://localhost:8000/feedback/resolve -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"source": "docs/contracts/acme_supply_2024.md"}'
+# 204 No Content
+```
+
 Interactive docs: `http://localhost:8000/docs`
 
 ## Project Structure
@@ -744,24 +869,35 @@ docquery/
 │   │   ├── sources.py         # scheme dispatch: sharepoint:// and gdrive:// pulls
 │   │   ├── docling_loader.py  # Docling parsing/chunking (pdf, office, images)
 │   │   ├── chunker.py         # markdown / recursive / semantic strategies
+│   │   ├── emphasis.py        # yellow/green PDF highlights → lexical terms + metadata
+│   │   ├── image_emphasis.py  # red boxes in screenshots → OCR → lexical terms
+│   │   ├── modified.py        # update date from PDF info / OOXML core properties
+│   │   ├── redact.py          # PII → typed placeholders, at the only door to Qdrant
 │   │   ├── sparse.py          # BM25 sparse vector computation
 │   │   └── pipeline.py        # ingestion orchestrator + sector/folders payload
 │   ├── retrieve/
 │   │   ├── embedder.py        # sentence-transformers wrapper
 │   │   ├── hybrid.py          # hybrid retrieval with RRF + sector filter
-│   │   ├── reranker.py        # cross-encoder reranking
+│   │   ├── affinity.py        # the document a question names, as a rerank preference
+│   │   ├── reranker.py        # cross-encoder reranking; scores all, truncates last
+│   │   ├── lookup.py          # sector/date lookups from the index, sector-filtered
 │   │   └── expand.py          # context expansion with the same sector guard
 │   ├── generate/
 │   │   ├── rag.py             # context assembly + LLM + citations + cost tracking
-│   │   └── contextualize.py   # follow-up rewriting; reads questions, never answers
+│   │   ├── contextualize.py   # follow-up rewriting; reads questions, never answers
+│   │   └── decompose.py       # compound-question splitting, one retrieval per part
 │   ├── history/
 │   │   ├── store.py           # conversations + turns; ownership is a WHERE clause
 │   │   └── schema.sql         # applied on first use, IF NOT EXISTS throughout
+│   ├── feedback/
+│   │   ├── store.py           # outdated-document reports; sector is a WHERE clause
+│   │   └── schema.sql         # shares history's MySQL, not its flag
 │   └── api/
 │       ├── app.py             # FastAPI app + security/rate-limit middlewares
+│       ├── auth.py            # Entra ID bearer validation; roles → sectors
 │       ├── guard.py           # prompt injection input validator + check_context
 │       ├── ratelimit.py       # sliding-window rate limit + body size cap
-│       ├── routes.py          # /health, /config, /query(+/stream), /ingest, /conversations
+│       ├── routes.py          # /health, /config, /query(+/stream), /ingest, /conversations, /feedback
 │       ├── schemas.py         # request/response models (+ tokens_in/out/cost_usd)
 │       └── static/            # the built SPA (generated; mounted at / if present)
 ├── frontend/                  # TS + Vite, no framework; built in its own Docker stage
@@ -778,7 +914,9 @@ docquery/
 │   ├── scripts/
 │   │   ├── generate_v2.py     # LLM-as-generator for dataset expansion
 │   │   ├── compare_chunkers.py # eval across markdown/recursive/semantic
+│   │   ├── compare_document_scope.py # affinity × decomposition, precision on the named doc
 │   │   ├── compare_followup.py # follow-up retrieval hit rate, rewrite on vs off
+│   │   ├── measure_ocr_coverage.py # per-page char deltas, OCR on vs off
 │   │   └── ablation_reranker.py # reranker on vs off
 │   ├── security/
 │   │   └── injection_suite.py # 47-attack OWASP LLM Top 10 test suite (incl. PT-BR + NFKC evasions)
@@ -829,8 +967,6 @@ Not implemented (still out of scope for a portfolio project):
 
 - **Per-user rate limiting** — the limiter keys on client IP, not on the token's `sub`. Two users behind one NAT share a bucket.
 - **Multi-worker rate limit / task store** — both are in-process. A real deployment with `uvicorn --workers N > 1` needs Redis (or Qdrant payload) for shared state.
-- **Streaming** — responses could be streamed; OpenAI SDK supports it.
-- **Chat history** — single-turn Q&A only, no conversation state.
 - **Experiment tracking** — RAGAS results are committed JSON. In prod: MLflow or W&B with CI-gated eval.
 
 ## License
