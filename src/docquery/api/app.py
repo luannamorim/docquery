@@ -83,6 +83,12 @@ async def lifespan(app: FastAPI):
             "AUTH_ENABLED is false — the API is running WITHOUT authentication "
             "and retrieval is unrestricted. Do not use in production."
         )
+        if settings.auth_local_user:
+            logger.warning(
+                "AUTH_LOCAL_USER=%s — every request acts as this user, including "
+                "its conversation history. Publish the port on localhost only.",
+                settings.auth_local_user,
+            )
     yield
 
 

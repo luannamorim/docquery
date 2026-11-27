@@ -23,6 +23,13 @@ class FrontendConfig(BaseModel):
     # switch is public by the same argument as appName: it reveals nothing a
     # caller could not learn by trying the endpoint.
     feedbackEnabled: bool = False
+    # Whether the API wants a bearer token at all. Public on the same argument:
+    # any request without a token already answers it. False means the browser
+    # skips sign-in entirely — there is no one for it to sign in as.
+    authEnabled: bool = True
+    # AUTH_LOCAL_USER, for display: with no sign-in the browser has no other
+    # way to learn who it acts as. Anyone reaching the API already is this user.
+    localUser: str = ""
 
 
 class QueryRequest(BaseModel):

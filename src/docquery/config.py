@@ -129,12 +129,19 @@ class Settings(BaseSettings):
     # Clock skew tolerance for exp/nbf/iat. Without it, container clock drift
     # produces intermittent 401s that are hard to diagnose.
     auth_leeway_seconds: int = 60
+    # Development only: with auth off, every request acts as this one user, so
+    # history and feedback have an owner on a machine with no Entra login.
+    # Anyone who reaches the port *is* this user — publish it on localhost
+    # only. Its owner id is "local:<name>", which no Entra oid (a GUID) can
+    # equal. Rejected alongside auth_enabled: there, the token decides.
+    auth_local_user: str = ""
 
     # Conversation history
     # Opt-in like auth_enabled and docling_enabled: the quickstart and the eval
     # runner have no MySQL, and a stateless /query stays the default. History is
     # owned by the token's `oid`, so it also requires auth_enabled — an
-    # unauthenticated deployment has no identity to attach a conversation to.
+    # unauthenticated deployment has no identity to attach a conversation to,
+    # unless auth_local_user names one.
     history_enabled: bool = False
     history_dsn: str = ""
     # How many earlier questions the follow-up rewrite may see. Bounded because
@@ -292,15 +299,17 @@ class Settings(BaseSettings):
 
         A conversation is owned by a token's oid, so without auth there is no
         owner — every conversation would be readable by whoever guessed its id.
-        Booting into that state is worse than not booting.
+        Booting into that state is worse than not booting. auth_local_user is
+        the one explicit way to name an owner without a token.
         """
         if self.history_enabled:
             if not self.history_dsn:
                 raise ValueError("history_enabled requires history_dsn")
-            if not self.auth_enabled:
+            if not (self.auth_enabled or self.auth_local_user):
                 raise ValueError(
-                    "history_enabled requires auth_enabled: a conversation is "
-                    "owned by the token's oid, and without one it has no owner"
+                    "history_enabled requires auth_enabled or auth_local_user: "
+                    "a conversation is owned by the token's oid, and without "
+                    "one it has no owner"
                 )
         return self
 
@@ -318,10 +327,11 @@ class Settings(BaseSettings):
                     "feedback_enabled requires history_dsn: reports share the "
                     "MySQL that conversation history uses"
                 )
-            if not self.auth_enabled:
+            if not (self.auth_enabled or self.auth_local_user):
                 raise ValueError(
-                    "feedback_enabled requires auth_enabled: a report is "
-                    "deduplicated by the token's oid and listed by sector"
+                    "feedback_enabled requires auth_enabled or auth_local_user: "
+                    "a report is deduplicated by the token's oid and listed by "
+                    "sector"
                 )
         return self
 
@@ -336,6 +346,11 @@ class Settings(BaseSettings):
         if self.auth_enabled and not (self.azure_tenant_id and self.azure_client_id):
             raise ValueError(
                 "auth_enabled requires azure_tenant_id and azure_client_id"
+            )
+        if self.auth_enabled and self.auth_local_user:
+            raise ValueError(
+                "auth_local_user applies only with auth_enabled=false: with "
+                "auth on, the token decides who the caller is"
             )
         return self
 

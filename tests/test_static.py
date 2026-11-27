@@ -57,7 +57,22 @@ def test_config_is_reachable_without_a_token():
         "clientId": "33333333-3333-3333-3333-333333333333",
         "appName": "docquery",
         "feedbackEnabled": False,
+        "authEnabled": True,
+        "localUser": "",
     }
+
+
+def test_config_tells_the_browser_when_auth_is_off():
+    """With AUTH_ENABLED=false the API reads no token, so the SPA must not ask
+    for one — a sign-in gate in front of an open API is a door to nowhere, and
+    one that fails outright wherever the Entra ids are unset."""
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        openai_api_key="sk-test", auth_enabled=False
+    )
+    try:
+        assert TestClient(app).get("/config").json()["authEnabled"] is False
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_the_app_name_is_configurable():

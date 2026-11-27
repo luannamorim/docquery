@@ -119,8 +119,8 @@ def get_owner(
 
     None means "no owner can be established", which disables history for the
     request rather than falling back to a shared bucket. history_enabled
-    already requires auth_enabled, so this is the residual case of a token that
-    carries no oid at all.
+    already requires auth_enabled or auth_local_user (whose claims carry an
+    oid), so this is the residual case of a token that carries no oid at all.
     """
     if not settings.history_enabled:
         return None
@@ -161,8 +161,8 @@ def get_reporter(
 
     Deliberately not get_owner, which is gated on history_enabled and would
     silently disable feedback whenever history is off. feedback_enabled
-    already requires auth_enabled, so None is the residual case of a token
-    with no oid at all.
+    already requires auth_enabled or auth_local_user, so None is the residual
+    case of a token with no oid at all.
     """
     if not settings.feedback_enabled:
         return None
@@ -289,6 +289,8 @@ def frontend_config(settings: SettingsDep) -> FrontendConfig:
         apiClientId=settings.azure_client_id,
         appName=settings.app_name,
         feedbackEnabled=settings.feedback_enabled,
+        authEnabled=settings.auth_enabled,
+        localUser=settings.auth_local_user,
     )
 
 

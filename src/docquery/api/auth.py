@@ -144,6 +144,20 @@ def roles_to_sectors(roles: list[str], settings: Settings) -> list[str]:
     return sorted(sectors)
 
 
+LOCAL_OWNER_PREFIX = "local:"
+
+
+def local_claims(settings: Settings) -> dict:
+    """The claims every request carries under auth_local_user.
+
+    Only the identity fields — oid as owner, name for display. No roles: with
+    auth off sectors and the admin check already do not apply, and claims that
+    looked like a grant would invite someone to start trusting them.
+    """
+    user = settings.auth_local_user
+    return {"oid": f"{LOCAL_OWNER_PREFIX}{user}", "name": user}
+
+
 def require_auth(
     settings: Annotated[Settings, Depends(get_settings)],
     credentials: Annotated[
@@ -154,10 +168,12 @@ def require_auth(
 
     Single entry point for authentication. FastAPI caches a dependency's result
     per request, so a route that also reads the sectors validates the token
-    once.
+    once. With auth off and auth_local_user set, the claims are that user's —
+    the one seam, so owner, reporter and display name follow without each
+    learning about it.
     """
     if not settings.auth_enabled:
-        return None
+        return local_claims(settings) if settings.auth_local_user else None
     if credentials is None:
         raise HTTPException(
             status_code=401, detail="Not authenticated", headers=_MISSING_TOKEN_HEADERS
