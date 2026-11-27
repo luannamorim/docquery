@@ -18,7 +18,7 @@ import {
   resolveReport,
   type Source,
 } from "./api";
-import { account, accessToken, initAuth, signIn, signOut } from "./auth";
+import { account, authHeader, authRequired, initAuth, signIn, signOut } from "./auth";
 import {
   answerBody,
   assistantColumn,
@@ -45,6 +45,8 @@ type Config = {
   apiClientId: string;
   appName: string;
   feedbackEnabled: boolean;
+  authEnabled: boolean;
+  localUser: string;
 };
 
 const root = document.getElementById("app")!;
@@ -52,6 +54,7 @@ let currentConversation: string | null = null;
 let inFlight: AbortController | null = null;
 let appName = "docquery";
 let feedbackEnabled = false;
+let localUser = "";
 let conversationFilter = "";
 let searchOpen = false;
 
@@ -244,9 +247,7 @@ async function refreshRail(rail: HTMLElement) {
   rail.append(fresh);
 
   try {
-    const response = await fetch("/conversations", {
-      headers: { Authorization: `Bearer ${await accessToken()}` },
-    });
+    const response = await fetch("/conversations", { headers: await authHeader() });
     const { conversations } = await response.json();
 
     const rows: HTMLElement[] = [];
@@ -342,7 +343,12 @@ async function refreshRail(rail: HTMLElement) {
     rail.append(el("div", "rail-divider"), review);
   }
 
-  const username = account()?.username ?? "";
+  // With auth off there is no session to leave, and a name only when
+  // AUTH_LOCAL_USER gives one.
+  const signedIn = authRequired();
+  if (!signedIn && !localUser) return;
+
+  const username = signedIn ? (account()?.username ?? "") : localUser;
   const foot = el("div", "rail-foot");
 
   // Initial disc, coloured by the same hash the sector tabs use. One colour
@@ -353,19 +359,22 @@ async function refreshRail(rail: HTMLElement) {
   const who = el("span", "who", shortName(username));
   who.title = username;
 
-  const out = el("button", "signout");
-  out.type = "button";
-  out.title = "Sair";
-  out.setAttribute("aria-label", "Sair");
-  out.append(exitIcon(), el("span", "signout-label", "Sair"));
-  out.addEventListener("click", () => {
-    // Local sign-out does not navigate, so nothing else will repaint the page.
-    signOut()
-      .then(() => signInScreen())
-      .catch((error) => console.error("logout falhou", error));
-  });
+  foot.append(disc, who);
 
-  foot.append(disc, who, out);
+  if (signedIn) {
+    const out = el("button", "signout");
+    out.type = "button";
+    out.title = "Sair";
+    out.setAttribute("aria-label", "Sair");
+    out.append(exitIcon(), el("span", "signout-label", "Sair"));
+    out.addEventListener("click", () => {
+      // Local sign-out does not navigate, so nothing else will repaint the page.
+      signOut()
+        .then(() => signInScreen())
+        .catch((error) => console.error("logout falhou", error));
+    });
+    foot.append(out);
+  }
   rail.append(foot);
 }
 
@@ -495,12 +504,13 @@ async function start() {
     const config = await loadConfig();
     appName = config.appName || appName;
     feedbackEnabled = config.feedbackEnabled ?? false;
+    localUser = config.localUser ?? "";
     document.title = appName;
-    const signedIn = await initAuth(config);
+    const ready = await initAuth(config);
     // Sign-in is always a deliberate click. Redirecting on load saved a click
     // and cost the only place an error could be read — and left no way to
     // stay signed out.
-    if (!signedIn) return signInScreen();
+    if (!ready) return signInScreen();
 
     const { rail, scroll, turns } = shell();
 

@@ -20,12 +20,26 @@ export type AuthConfig = {
   clientId: string;
   /** The API's own client id — the audience we need a token *for*. */
   apiClientId: string;
+  /** False under AUTH_ENABLED=false: the API reads no token. */
+  authEnabled: boolean;
 };
 
 let msal: PublicClientApplication | null = null;
 let scopes: string[] = [];
+let required = true;
 
-export async function initAuth(config: AuthConfig): Promise<AccountInfo | null> {
+/**
+ * Whether the app can be used yet: signed in, or nothing to sign in to.
+ *
+ * With auth off MSAL is never built — the API would ignore the token, and the
+ * Entra ids may well be unset, in which case the redirect could only fail.
+ */
+export async function initAuth(config: AuthConfig): Promise<boolean> {
+  // Only an explicit false turns it off: a config without the field must not
+  // fail open into sending requests with no token.
+  required = config.authEnabled !== false;
+  if (!required) return true;
+
   msal = new PublicClientApplication({
     auth: {
       clientId: config.clientId,
@@ -51,14 +65,19 @@ export async function initAuth(config: AuthConfig): Promise<AccountInfo | null> 
   const result = await msal.handleRedirectPromise();
   if (result?.account) {
     msal.setActiveAccount(result.account);
-    return result.account;
+    return true;
   }
   const [account] = msal.getAllAccounts();
   if (account) {
     msal.setActiveAccount(account);
-    return account;
+    return true;
   }
-  return null;
+  return false;
+}
+
+/** Whether there is a signed-in user to show and to sign out. */
+export function authRequired(): boolean {
+  return required;
 }
 
 /**
@@ -103,7 +122,7 @@ export function account(): AccountInfo | null {
  * seconds and conversations last much longer than a token does, so a token
  * captured at sign-in would expire mid-session.
  */
-export async function accessToken(): Promise<string> {
+async function accessToken(): Promise<string> {
   if (!msal) throw new Error("auth not initialised");
   const activeAccount = msal.getActiveAccount();
   if (!activeAccount) throw new Error("not signed in");
@@ -121,4 +140,15 @@ export async function accessToken(): Promise<string> {
     }
     throw error;
   }
+}
+
+/**
+ * The Authorization header for one API request — none when auth is off.
+ *
+ * The one door every request goes through, so no call site can decide on its
+ * own whether a token is needed.
+ */
+export async function authHeader(): Promise<Record<string, string>> {
+  if (!required) return {};
+  return { Authorization: `Bearer ${await accessToken()}` };
 }

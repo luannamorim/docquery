@@ -4,7 +4,7 @@
  * Served from the same origin as this bundle, so requests are relative and
  * there is no CORS in play — which is why app.py can keep saying it has none.
  */
-import { accessToken } from "./auth";
+import { authHeader } from "./auth";
 
 export type Source = {
   index: number;
@@ -44,7 +44,7 @@ export type StreamEvent =
 
 async function authorized(): Promise<HeadersInit> {
   return {
-    Authorization: `Bearer ${await accessToken()}`,
+    ...(await authHeader()),
     "Content-Type": "application/json",
   };
 }
