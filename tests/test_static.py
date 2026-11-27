@@ -26,6 +26,23 @@ def test_the_api_still_answers_when_a_frontend_is_mounted(tmp_path):
     assert "docquery" in client.get("/").text
 
 
+def test_frontend_enabled_false_skips_an_existing_build(tmp_path):
+    """The image always carries a build, so its presence cannot be the switch."""
+    (tmp_path / "index.html").write_text("<!doctype html>")
+    assert mount_frontend(app, tmp_path, enabled=False) is False
+
+
+def test_config_is_gone_when_the_frontend_is_disabled():
+    """/config exists only for the browser; API-only leaves /health alone open."""
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        openai_api_key="sk-test", frontend_enabled=False
+    )
+    try:
+        assert TestClient(app).get("/config").status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_a_missing_build_directory_is_not_an_error(tmp_path):
     """A checkout has no build. Importing the app must not require one."""
     assert mount_frontend(app, tmp_path / "does-not-exist") is False

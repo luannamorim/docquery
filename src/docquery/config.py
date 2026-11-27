@@ -123,6 +123,11 @@ class Settings(BaseSettings):
     # GET /config so one image can be configured per environment. Also not a
     # secret — a public client has none by definition.
     frontend_client_id: str = ""
+    # Whether the API serves the browser client at all. Off for an API-only
+    # deployment (another client, or a proxy serving its own front): the SPA is
+    # not mounted and GET /config — which exists only for it — answers 404, so
+    # /health is left as the one open endpoint.
+    frontend_enabled: bool = True
     # What the browser calls this deployment. Served to the client rather than
     # compiled into the bundle so one image can carry any company's name.
     app_name: str = "docquery"

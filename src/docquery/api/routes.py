@@ -282,7 +282,12 @@ def frontend_config(settings: SettingsDep) -> FrontendConfig:
     identifiers, and the SPA is a public client with no secret to leak. Serving
     them rather than baking them into the bundle is what lets one image be
     configured per environment.
+
+    With frontend_enabled off there is no browser to configure, so it answers
+    404 rather than leave a second open endpoint serving nobody.
     """
+    if not settings.frontend_enabled:
+        raise HTTPException(status_code=404, detail="Not Found")
     return FrontendConfig(
         tenantId=settings.azure_tenant_id,
         clientId=settings.frontend_client_id,

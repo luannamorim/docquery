@@ -89,6 +89,9 @@ async def lifespan(app: FastAPI):
                 "its conversation history. Publish the port on localhost only.",
                 settings.auth_local_user,
             )
+    # Here rather than at import: settings are read at startup, and every
+    # router is already included by now, so the catch-all still lands last.
+    mount_frontend(app, STATIC_DIR, enabled=settings.frontend_enabled)
     yield
 
 
@@ -100,8 +103,8 @@ app.include_router(system_router)
 app.include_router(router)
 
 
-def mount_frontend(app: FastAPI, directory: Path) -> bool:
-    """Serve the built SPA at /, if it has been built. Returns whether it was.
+def mount_frontend(app: FastAPI, directory: Path, enabled: bool = True) -> bool:
+    """Serve the built SPA at /, if enabled and built. Returns whether it was.
 
     Mounted last and deliberately: a mount at "/" is a catch-all, so it must be
     registered after every router or it would swallow /query and /health.
@@ -111,15 +114,22 @@ def mount_frontend(app: FastAPI, directory: Path) -> bool:
     environment. It also keeps `docker compose up` a single deployable.
 
     Conditional because a checkout has no build: CI, the test suite and the eval
-    runner all import this module, and none of them run npm.
+    runner all import this module, and none of them run npm. FRONTEND_ENABLED
+    turns it off where a build exists but the deployment is API-only — the
+    image always carries one.
     """
+    if not enabled:
+        logger.info("FRONTEND_ENABLED is false — not serving the frontend")
+        return False
     index = directory / "index.html"
     if not index.is_file():
         return False
+    if any(getattr(route, "name", None) == "frontend" for route in app.routes):
+        return True  # a second lifespan (tests) must not stack another mount
     app.mount("/", StaticFiles(directory=directory, html=True), name="frontend")
     logger.info("Serving frontend from %s", directory)
     return True
 
 
 # Built by the Dockerfile's node stage into the image; absent in a checkout.
-mount_frontend(app, Path(__file__).parent / "static")
+STATIC_DIR = Path(__file__).parent / "static"
